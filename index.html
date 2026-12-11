@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service usage — last 30 days</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+  .numbers { display: flex; gap: 1rem; flex-wrap: wrap; }
+  .num { flex: 1; min-width: 200px; border: 1px solid #ddd; border-radius: 8px; padding: 1rem; }
+  .num b { font-size: 1.8rem; display: block; }
+  .num span { color: #555; font-size: 0.9rem; }
+  .banner { background: #fff3cd; border: 1px solid #e0a800; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  .filters { display: flex; gap: 1rem; flex-wrap: wrap; align-items: end; margin-top: 1rem; }
+  .filters label { font-size: 0.9rem; color: #555; display: block; }
+  select, input { font-size: 1rem; padding: 0.3rem; }
+  table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+  th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #eee; }
+  th { background: #f6f6f6; }
+  td.num-cell, th.num-cell { text-align: right; }
+  .note { color: #555; font-size: 0.9rem; margin-top: 1.5rem; }
+</style>
+</head>
+<body>
+<h1>Service usage — last 30 days</h1>
+
+<div class="numbers">
+  <div class="num"><b id="worst">…</b><span id="worst-label">worst error rate today</span></div>
+  <div class="num"><b id="cost">…</b><span id="cost-label">total cost, 30 days</span></div>
+  <div class="num"><b id="errors">…</b><span id="errors-label">errors today vs yesterday</span></div>
+</div>
+
+<div class="banner" id="banner">…</div>
+
+<div class="filters">
+  <div><label for="filter">Service</label>
+    <select id="filter"><option value="">All services</option></select></div>
+  <div><label for="from">From</label><input type="date" id="from"></div>
+  <div><label for="to">To</label><input type="date" id="to"></div>
+</div>
+
+<table>
+  <thead><tr>
+    <th>Service</th><th class="num-cell">Requests</th><th class="num-cell">Errors</th>
+    <th class="num-cell">Error rate</th><th class="num-cell">p95 median / max</th>
+    <th class="num-cell">Cost</th>
+  </tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<p class="note" id="table-note"></p>
+
+<div class="note">
+  <h3>Data quality — what was fixed before adding anything up</h3>
+  <ul id="fixes"></ul>
+  <p>Weekend traffic drops about 40–45% across every service. That is a
+  normal weekly pattern, not an incident, so it is not flagged above.</p>
+</div>
+
+<script>
+const fmt = n => n.toLocaleString("en-US");
+const money = n => "$" + n.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+let summary = null;
+
+async function load() {
+  summary = await (await fetch("/api/summary")).json();
+  const w = summary.worst_today;
+  document.getElementById("worst").textContent = w.error_rate.toFixed(2) + "% — " + w.service;
+  document.getElementById("worst-label").textContent =
+    "worst error rate today (" + summary.latest_date + "): " + fmt(w.errors) +
+    " errors, " + w.share_of_today_errors + "% of all errors today, p95 " + fmt(w.p95_ms) + " ms";
+  document.getElementById("cost").textContent = money(summary.total_cost);
+  document.getElementById("cost-label").textContent =
+    "total cost, 30 days (" + fmt(summary.total_requests) + " requests, " +
+    fmt(summary.total_errors) + " errors)";
+  document.getElementById("errors").textContent =
+    fmt(summary.errors_today) + " vs " + fmt(summary.errors_yesterday);
+  document.getElementById("errors-label").textContent =
+    "errors today (" + summary.latest_date + ") vs yesterday (" + summary.previous_date + ")";
+
+  const i = summary.insight;
+  document.getElementById("banner").textContent =
+    "Look at search first. It went from about " + fmt(i.early_errors_per_day) +
+    " errors/day and p95 " + fmt(i.early_p95_ms) + " ms at the start of the month to " +
+    fmt(i.latest_errors) + " errors and p95 " + fmt(i.latest_p95_ms) + " ms on " +
+    i.latest_date + " (" + i.latest_error_rate.toFixed(2) + "% error rate). " +
+    "Every other service is broadly flat.";
+
+  const sel = document.getElementById("filter");
+  summary.per_service.forEach(s => {
+    const o = document.createElement("option");
+    o.value = s.service; o.textContent = s.service; sel.appendChild(o);
+  });
+
+  const fixes = document.getElementById("fixes");
+  summary.data_quality.forEach(f => {
+    const li = document.createElement("li");
+    li.textContent = f;
+    fixes.appendChild(li);
+  });
+
+  ["filter", "from", "to"].forEach(id =>
+    document.getElementById(id).addEventListener("change", render));
+  render();
+}
+
+// The table is rebuilt from /api/usage so the date filter is real,
+// not just hiding rows that were already loaded.
+async function render() {
+  const service = document.getElementById("filter").value;
+  const from = document.getElementById("from").value;
+  const to = document.getElementById("to").value;
+  const params = new URLSearchParams();
+  if (service) params.set("service", service);
+  if (from) params.set("date_from", from);
+  if (to) params.set("date_to", to);
+
+  const data = await (await fetch("/api/usage?" + params)).json();
+  const grouped = {};
+  data.rows.forEach(r => {
+    const s = grouped[r.service] ??= {service: r.service, requests: 0, errors: 0, cost: 0, p95: []};
+    s.requests += r.requests;
+    s.errors += r.errors;
+    s.cost += r.cost_usd;
+    if (r.p95_ms !== null) s.p95.push(r.p95_ms);
+  });
+
+  const rows = Object.values(grouped)
+    .map(s => ({...s, rate: 100 * s.errors / s.requests}))
+    .sort((a, b) => b.rate - a.rate);
+
+  const tbody = document.getElementById("rows");
+  tbody.replaceChildren(...rows.map(s => {
+    const tr = document.createElement("tr");
+    const p95 = s.p95.length
+      ? fmt([...s.p95].sort((a, b) => a - b)[Math.floor(s.p95.length / 2)]) +
+        " / " + fmt(Math.max(...s.p95)) + " ms"
+      : "no data";
+    [s.service, fmt(s.requests), fmt(s.errors), s.rate.toFixed(2) + "%", p95, money(s.cost)]
+      .forEach((text, idx) => {
+        const td = document.createElement("td");
+        if (idx > 0) td.className = "num-cell";
+        td.textContent = text;
+        tr.appendChild(td);
+      });
+    return tr;
+  }));
+
+  document.getElementById("table-note").textContent = rows.length
+    ? "Sorted by error rate, worst first. p95 is the median of the daily p95 values, with the worst day next to it."
+    : "No rows match that filter.";
+}
+
+load();
+</script>
+</body>
+</html>
